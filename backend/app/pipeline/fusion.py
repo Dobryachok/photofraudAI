@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 LIMITATIONS = (
-    "Прототип считает классические форензик-признаки: EXIF/XMP, наличие манифеста C2PA, "
-    "перцептивный хеш, спектр FFT и Error Level Analysis. Дообученный ансамбль CNN/CLIP "
-    "и Grad-CAM для HoReCa не подключены. Тепловая карта — это неоднородность JPEG-сжатия, "
-    "а не карта активации нейросети. Балл 0–100 — эвристика, а не обещанная точность 90%."
+    "Прототип смотрит метаданные и служебные блоки файла, периодичность остатка, "
+    "неоднородность JPEG-сжатия и повтор снимка по хешу. Это не дообученный детектор еды: "
+    "современная генерация без следов в файле и без периодической сетки может остаться тихой. "
+    "Тепловая карта показывает участок с чужим сжатием, а не Grad-CAM."
 )
 
 
@@ -22,35 +22,39 @@ def combine(
     meta_score = int(metadata["score"])
     freq_score = int(frequency["score"])
     ela_score = int(ela["score"])
-    dup_score = 92 if duplicate["match"] else _near_duplicate_score(duplicate.get("distance"))
+    dup_score = 88 if duplicate["match"] else 0
+    editor = bool(metadata["editor_detected"])
+    ai_tool = bool(metadata["ai_tool_detected"])
 
-    ai_share = int(
-        round(
-            0.34 * freq_score
-            + 0.33 * ela_score
-            + 0.23 * meta_score
-            + 0.10 * dup_score
-        )
-    )
+    # Empty metadata used to add a flat 12 points to every photo.
+    meta_weight = meta_score if editor or ai_tool else min(meta_score, 8)
+    # A repeated upload is reported on its own card. It must not turn a clean
+    # photo into a high fraud score.
+    dup_weight = min(dup_score, 36)
+    ai_share = int(round(0.42 * freq_score + 0.42 * ela_score + 0.16 * meta_weight))
+    ai_share = max(ai_share, freq_score if freq_score >= 55 else 0)
+    # A large quiet patch is rare on a real photo. Lift it into the review band.
+    if ela_score >= 18:
+        ai_share = max(ai_share, max(ela_score, 62))
+    if editor:
+        ai_share = max(ai_share, 70)
+    if ai_tool:
+        ai_share = max(ai_share, 92)
     if duplicate["match"]:
-        ai_share = max(ai_share, 72)
-    if metadata["ai_tool_detected"]:
-        ai_share = max(ai_share, 90)
-    ai_share = int(max(0, min(100, ai_share)))
+        ai_share = min(100, ai_share + 8)
+    ai_share = int(max(0, min(100, ai_share + dup_weight * 0.05)))
 
     freq_high = freq_score >= 55
-    edit_high = metadata["editor_detected"] or (ela_score >= 50 and not blurry)
-    clean_camera = (
+    edit_high = editor or (ela_score >= 18 and not blurry)
+    conflict = (
         bool(metadata.get("camera"))
-        and not metadata["editor_detected"]
-        and not metadata["ai_tool_detected"]
-        and ela_score < 35
-    )
-    conflict = (clean_camera and freq_score >= 60) or (
-        metadata["editor_detected"] and ela_score < 20 and freq_score < 40
+        and not editor
+        and not ai_tool
+        and freq_high
+        and ela_score < 30
     )
 
-    if metadata["ai_tool_detected"]:
+    if ai_tool:
         verdict = "ai"
     elif blurry and not freq_high and not edit_high:
         verdict = "inconclusive"
@@ -59,28 +63,28 @@ def combine(
     elif edit_high and not freq_high:
         verdict = "edited"
     elif freq_high and edit_high:
-        verdict = "ai" if freq_score >= ela_score and not metadata["editor_detected"] else "edited"
-    elif max(freq_score, ela_score) < 40 and meta_score < 50:
+        verdict = "edited" if editor and ela_score >= freq_score else "ai"
+    elif max(freq_score, ela_score) < 35 and not editor:
         verdict = "real"
     else:
         verdict = "inconclusive"
 
-    confidence = 0.62
-    dominant = max(freq_score, ela_score, meta_score, dup_score)
-    second = sorted((freq_score, ela_score, meta_score, dup_score))[-2]
-    if dominant - second >= 25:
+    confidence = 0.58
+    if editor or ai_tool:
+        confidence += 0.2
+    if freq_high or ela_score >= 18:
+        confidence += 0.12
+    if verdict == "real" and ai_share < 30:
         confidence += 0.16
     if not blurry:
-        confidence += 0.08
+        confidence += 0.06
     if blurry:
-        confidence -= 0.32
+        confidence -= 0.28
     if conflict:
-        confidence -= 0.24
-    if verdict == "real" and ai_share < 25:
-        confidence += 0.08
-    confidence = round(max(0.15, min(0.92, confidence)), 2)
+        confidence -= 0.18
+    confidence = round(max(0.18, min(0.92, confidence)), 2)
 
-    policy = _policy(ai_share, confidence, blurry, conflict)
+    policy = _policy(ai_share, confidence, blurry, conflict, duplicate["match"], editor, ai_tool)
     summary = _summary(verdict, policy, ai_share, blurry, conflict, duplicate["match"])
     return {
         "ai_share": ai_share,
@@ -94,24 +98,26 @@ def combine(
     }
 
 
-def _near_duplicate_score(distance: int | None) -> int:
-    if distance is None:
-        return 0
-    if distance <= 8:
-        return 35
-    if distance <= 12:
-        return 15
-    return 0
-
-
-def _policy(ai_share: int, confidence: float, blurry: bool, conflict: bool) -> str:
-    if blurry or conflict or confidence < 0.5:
+def _policy(
+    ai_share: int,
+    confidence: float,
+    blurry: bool,
+    conflict: bool,
+    duplicate: bool,
+    editor: bool,
+    ai_tool: bool,
+) -> str:
+    if blurry and not editor and not ai_tool:
         return "manual_review"
-    if ai_share >= 85 and confidence >= 0.72:
+    if conflict or (confidence < 0.45 and not editor and not ai_tool):
+        return "manual_review"
+    if ai_tool or (ai_share >= 85 and confidence >= 0.72 and not duplicate):
         return "block"
+    if editor and ai_share >= 70:
+        return "manual_review"
     if ai_share >= 60:
         return "manual_review"
-    if ai_share >= 40:
+    if duplicate or ai_share >= 40:
         return "mark"
     return "pass"
 
@@ -140,8 +146,8 @@ def _summary(
     if blurry:
         notes.append("Кадр размыт, поэтому уверенность снижена.")
     if conflict:
-        notes.append("Сигналы расходятся, поэтому уверенность снижена.")
+        notes.append("В файле есть данные камеры, а спектр с ними спорит.")
     if duplicate:
-        notes.append("Похожий снимок уже был в истории проверок.")
+        notes.append("Такой снимок уже проверяли: это повтор, а не отдельное доказательство генерации.")
     extra = (" " + " ".join(notes)) if notes else ""
     return f"{labels[verdict]} (подозрительность {ai_share} из 100): {policies[policy]}.{extra}"

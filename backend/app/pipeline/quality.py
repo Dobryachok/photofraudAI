@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
-BLUR_THRESHOLD = 80.0
+# Real phone photos in this project sit well above 200. Only a mushy frame
+# should lose confidence; a slightly soft messenger JPEG should not.
+BLUR_THRESHOLD = 40.0
 
 
 def laplacian_variance(image: Image.Image) -> float:

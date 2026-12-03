@@ -61,11 +61,16 @@ def inspect(data: bytes, image: Image.Image) -> dict[str, Any]:
     when = tags.get("datetime_original") or tags.get("datetime")
     c2pa = "manifest_present" if _has_c2pa(data) else "absent"
 
+    embedded_editor, embedded_ai = _scan_payload(data)
     haystack = " ".join(
-        part for part in (software, xmp_text[:4000] if xmp_text else None) if part
+        part
+        for part in (software, embedded_editor, embedded_ai, xmp_text[:4000] if xmp_text else None)
+        if part
     ).lower()
-    editor = _match_marker(haystack, EDITOR_MARKERS)
-    ai_tool = _match_marker(haystack, AI_TOOL_MARKERS)
+    editor = _match_marker(haystack, EDITOR_MARKERS) or embedded_editor
+    ai_tool = _match_marker(haystack, AI_TOOL_MARKERS) or embedded_ai
+    if embedded_editor and not software:
+        software = embedded_editor
 
     anomalies: list[str] = []
     if editor:
@@ -94,7 +99,7 @@ def inspect(data: bytes, image: Image.Image) -> dict[str, Any]:
             "а не доказательство нейросетевой генерации."
         )
     else:
-        score = 12
+        score = 20 if any("Дата съёмки" in item for item in anomalies) else 0
         software_note = f"ПО: {software}. " if software else "Тег ПО пуст. "
         c2pa_note = (
             "Манифест C2PA найден, но подпись здесь не проверяется."
@@ -181,6 +186,26 @@ def _xmp_value(xmp: str, field: str) -> str | None:
     if match:
         return match.group(1).strip() or None
     return None
+
+
+def _scan_payload(data: bytes) -> tuple[str | None, str | None]:
+    """Catch editor and generator traces that are not in the Software tag."""
+    editor = None
+    if b"8BIM" in data or b"Photoshop" in data:
+        editor = "photoshop"
+    elif b"GIMP" in data or b"gimp xcf" in data.lower():
+        editor = "gimp"
+
+    lowered = data.lower()
+    ai_tool = None
+    if b"Negative prompt" in data or (b"Steps:" in data and b"Sampler" in data):
+        ai_tool = "stable diffusion"
+    else:
+        for marker in (b"midjourney", b"stable diffusion", b"novelai", b"comfyui", b"automatic1111"):
+            if marker in lowered:
+                ai_tool = marker.decode("ascii")
+                break
+    return editor, ai_tool
 
 
 def _has_c2pa(data: bytes) -> bool:
